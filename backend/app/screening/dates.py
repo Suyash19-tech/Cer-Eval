@@ -9,10 +9,21 @@ _MONTHS.update({m.lower(): i for i, m in enumerate(calendar.month_abbr) if m})
 _MON = r"(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
 _PATTERNS = [
     ("iso", re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")),
-    ("dmy_name", re.compile(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?[ \-./]*{_MON}\.?[ \-./,]*(\d{{4}})\b", re.I)),
+    ("dmy_name", re.compile(rf"\b(\d{{1,2}})(?:\s?(?:st|nd|rd|th))?[ \-./]*{_MON}\.?[ \-./,]*(\d{{4}})\b", re.I)),
     ("mdy_name", re.compile(rf"\b{_MON}\.? (\d{{1,2}})(?:st|nd|rd|th)?,? (\d{{4}})\b", re.I)),
     ("numeric", re.compile(r"\b(\d{1,2})[/.](\d{1,2})[/.](\d{4})\b")),
+    ("numeric", re.compile(r"\b(\d{1,2})-(\d{1,2})-(\d{4})\b")),
 ]
+DATE = (rf"(?:\d{{4}}-\d{{2}}-\d{{2}}|\d{{1,2}}[/.\-]\d{{1,2}}[/.\-]\d{{4}}|"
+        rf"\d{{1,2}}(?:\s?(?:st|nd|rd|th))?[ \-./]*{_MON}\.?[ \-./,]*\d{{4}}|{_MON}\.? \d{{1,2}}(?:st|nd|rd|th)?,? \d{{4}})")
+_RANGE = re.compile(rf"\bvalid(?:ity)?(?:\s+period)?(?:\s+from)?\s*[:\-\u2013]?\s*{DATE}\s*"
+                    rf"(?P<end>(?:to|till|until|up\s*to|through|-|\u2013)\s*{DATE})", re.I)
+
+
+def range_end(text: str) -> str | None:
+    """The closing part of "valid from <date> to <date>", exactly as written."""
+    m = _RANGE.search(text)
+    return m.group("end") if m else None
 
 
 def _mk(y: int, m: int, d: int) -> date | None:
