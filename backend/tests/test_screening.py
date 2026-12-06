@@ -122,6 +122,132 @@ def test_helpers():
     assert cert_version("ISO 14001", "ISO 14001 : 2015 certificate") == "2015"
 
 
+# ---- wrong passes that must never come back ---------------------------------------------------
+ISO = RequirementSpec("R", True, "ISO 9001", "2015", None, [])
+
+
+def iso(quote="This is to certify that Vendor Alpha Ltd is certified to ISO 9001:2015.", **kw):
+    return cand(supporting_text=quote, **kw)
+
+
+@pytest.mark.parametrize("holder", ["Vendor Alpha Pvt. Ltd.", "M/s. Vendor Alpha Private Limited", "Vendor Alpha (P) Ltd", "VENDOR ALPHA"])
+def test_same_company_written_differently(holder):
+    assert holder_matches(holder, "Vendor Alpha Ltd")
+
+
+@pytest.mark.parametrize("holder,vendor", [
+    ("Alpha Aerospace Components Pvt Ltd", "Alpha Aerospace Pvt Ltd"),
+    ("Alpha Pvt Ltd", "Alpha Aerospace Pvt Ltd"),
+    ("Starlight Engineering Ltd", "Star Ltd"),
+])
+def test_similar_company_name_is_not_the_same_company(holder, vendor):
+    assert not holder_matches(holder, vendor)
+
+
+@pytest.mark.parametrize("quote", [
+    "Vendor Alpha Ltd is not certified to ISO 9001:2015.",
+    "Vendor Alpha Ltd has applied for certification to ISO 9001:2015.",
+    "Vendor Alpha Ltd certification to ISO 9001:2015 is suspended.",
+    "The certificate of Vendor Alpha Ltd for ISO 9001:2015 has been withdrawn.",
+    "ISO 9001:2015 certificate of Vendor Alpha Ltd stands cancelled.",
+    "ISO 9001:2015 registration of Vendor Alpha Ltd was revoked on 3 May 2026.",
+])
+def test_certificate_not_in_force_needs_review(quote):
+    assert run(iso(quote), ISO).status == S.NEEDS_HUMAN_REVIEW
+
+
+def test_status_stamped_elsewhere_on_the_certificate_needs_review():
+    page = "This is to certify that Vendor Alpha Ltd is certified to ISO 9001:2015.\nValid until 2027-12-31\nSTATUS: SUSPENDED"
+    v = run(iso(document_text=page), ISO)
+    assert v.status == S.NEEDS_HUMAN_REVIEW and "suspended" in v.reasons[0].lower()
+
+
+@pytest.mark.parametrize("footer", [
+    "This certificate may be suspended or withdrawn if surveillance audits are not completed.",
+    "The registrar can be contacted. This certificate shall be\nwithdrawn in case of misuse.",
+    "SYNTHETIC - NOT VALID FOR PROCUREMENT",
+])
+def test_standard_certificate_wording_is_not_a_status_problem(footer):
+    page = f"This is to certify that Vendor Alpha Ltd is certified to ISO 9001:2015.\nValid until 2027-12-31\n{footer}"
+    assert run(iso(document_text=page), ISO).status == S.COMPLIANT
+
+
+def test_notice_in_another_vendor_document_needs_review():
+    letter = "Please note that our ISO 9001 certificate is currently under suspension."
+    v = validate_candidate(ISO, iso(), vendor_name="Vendor Alpha", as_of=AS_OF, global_conditions=[], vendor_texts=[letter])
+    assert v.status == S.NEEDS_HUMAN_REVIEW
+
+
+def test_expired_stays_expired_even_with_a_status_problem():
+    c = iso("Vendor Alpha Ltd certification to ISO 9001:2015 is suspended.", expiry_text="Valid until 2026-01-01")
+    assert run(c, ISO).status == S.EXPIRED
+
+
+@pytest.mark.parametrize("rule", [
+    "At least 6 months validity remaining", "Minimum 6 (six) months validity remaining",
+    "Minimum six (6) months validity remaining", "At least six months validity remaining",
+    "Certificate must be valid for at least 1 year from the bid date",
+])
+def test_remaining_validity_wordings(rule):
+    assert run(cand(expiry_text="Valid until 2027-02-01"), global_conditions=[rule]).status == S.MISMATCH
+
+
+@pytest.mark.parametrize("condition", [
+    "Certificate issued within the last 36 months", "Certificate validity period of 3 years",
+    "Valid certificate obtained at least 12 months ago", "Certificate must be valid for at least 3 years from date of issue",
+])
+def test_other_periods_are_not_read_as_remaining_validity(condition):
+    spec = RequirementSpec("R", True, "AS9100", "D", None, [condition])
+    assert run(cand(), spec).status == S.NEEDS_HUMAN_REVIEW
+
+
+@pytest.mark.parametrize("rule", [
+    "At least 6 months validity remaining and issued by an IAF accredited body",
+    "Minimum 6 months validity remaining; registrar must be NABCB accredited",
+])
+def test_rest_of_a_combined_rule_is_not_silently_ignored(rule):
+    long_validity = run(cand(), global_conditions=[rule])
+    assert long_validity.status == S.NEEDS_HUMAN_REVIEW and rule in long_validity.reasons[0]
+    assert run(cand(expiry_text="Valid until 2027-02-01"), global_conditions=[rule]).status == S.MISMATCH
+
+
+@pytest.mark.parametrize("rule", [
+    "Certificates must have at least 6 months validity remaining.",
+    "All certificates shall be valid for a minimum of 6 months from the date of bid submission",
+    "Certificate should have 6 months of remaining validity on the tender closing date",
+])
+def test_plain_validity_rule_needs_no_human(rule):
+    assert run(cand(), global_conditions=[rule]).status == S.COMPLIANT
+
+
+@pytest.mark.parametrize("text", ["Valid until 31-12-2027", "Valid until 31 st Dec 2027", "Valid from 01/07/2025 to 31/12/2027",
+                                  "Validity: 01-07-2025 - 31-12-2027"])
+def test_more_expiry_wordings_are_read(text):
+    v = run(cand(expiry_text=text))
+    assert v.status == S.COMPLIANT and v.evidence["expiry_date"] == "2027-12-31"
+
+
+def test_dashed_ambiguous_date_is_still_not_guessed():
+    assert run(cand(expiry_text="Valid until 03-04-2027")).status == S.NEEDS_HUMAN_REVIEW
+
+
+@pytest.mark.parametrize("line", [
+    "Valid until 2028-06-30", "Valid till: 30/06/2028", "Valid upto - 30-06-2028", "Expiry Date - 30-06-2028",
+    "Valid from 01/07/2025 to 30/06/2028", "Validity: 30.06.2028", "Validity: 01 July 2025 to 30 June 2028",
+    "Date of Expiry: 30 June 2028",
+])
+def test_fallback_reads_common_expiry_layouts(line):
+    from app.rag.chunker import Chunk
+    from app.rag.service import SearchHit
+    from app.services.vendor_service import fallback_certificates
+
+    text = f"This is to certify that Vendor Alpha Ltd is certified to ISO 9001:2015.\n{line}\nIssued by Test Registrar."
+    out = fallback_certificates("ISO 9001", [SearchHit(Chunk("c", "d", "v", "x.pdf", 1, "OTHER_CERTIFICATION", text), 1.0)])
+    assert out[0].expiry_text and out[0].expiry_text in text
+    v = run(iso(expiry_text=out[0].expiry_text), ISO)
+    assert v.evidence["expiry_date"] == "2028-06-30"
+
+
 # ---- gate ------------------------------------------------------------------------------------
 def test_gate():
     assert decide_eligibility([("a", True, S.COMPLIANT), ("b", True, S.COMPLIANT)])[0] == E.PASS

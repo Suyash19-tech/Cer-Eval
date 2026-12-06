@@ -20,6 +20,7 @@ from app.rag.service import RagService
 from app.schemas.certificates import LLMCertificate
 from app.schemas.enums import EligibilityStatus, ValidationStatus, WorkflowStatus
 from app.schemas.requirements import RequirementCategory
+from app.screening.dates import DATE, range_end
 from app.screening.gate import decide_eligibility
 from app.screening.validator import (
     Candidate, RequirementSpec, Verdict, best_verdict, min_remaining_months, required_token, token_in, validate_candidate,
@@ -81,12 +82,18 @@ def _spec(r: TenderRequirement) -> RequirementSpec:
     return RequirementSpec(r.requirement_code, r.mandatory, r.standard, r.version, r.certificate_name, list(conds))
 
 
+def _vendor_document_texts(db: Session, vendor_id: str) -> dict[str, str]:
+    docs = db.scalars(select(Document).where(Document.vendor_id == vendor_id)).all()
+    return {d.id: "\n".join(p["text"] for p in (d.pages or [])) for d in docs}
+
+
 def _vendor_pages_text(db: Session, vendor_id: str) -> list[str]:
     docs = db.scalars(select(Document).where(Document.vendor_id == vendor_id)).all()
     return [p["text"] for d in docs for p in (d.pages or [])]
 
 
-_EXPIRY = re.compile(r"(?:valid\s+(?:until|till|up\s*to|through)|expir\w*(?:\s+(?:on|date))?\s*:?)\s*[0-9A-Za-z][0-9A-Za-z ,/.\-]{3,24}?"
+_EXPIRY = re.compile(r"(?:valid\s+(?:until|till|up\s*to|through)\s*[:\-\u2013]?|expir\w*(?:\s+(?:on|date))?\s*[:\-\u2013]?|"
+                     rf"validity\s*[:\-\u2013](?=\s*{DATE}))\s*[0-9A-Za-z][0-9A-Za-z ,/.\-]{{3,24}}?"
                      r"(?=\s{2,}|\n|$|\.\s|\s(?:Issued|Certificate|Scope)\b)", re.I)
 _HOLDER = re.compile(r"certif\w+\s+that\s+(.+?)\s+(?:is|has been|are)\s+certified", re.I)
 
@@ -103,7 +110,7 @@ def fallback_certificates(token: str, hits: list) -> list[LLMCertificate]:
         if quote is None:
             continue
         m = _EXPIRY.search(text)
-        expiry = m.group(0).strip().rstrip(".") if m else None
+        expiry = range_end(text) or (m.group(0).strip().rstrip(".") if m else None)
         holder = _HOLDER.search(quote)
         out.append(LLMCertificate(holder_name=holder.group(1) if holder else None, supporting_text=quote, expiry_text=expiry))
     return out[:4]
@@ -111,7 +118,7 @@ def fallback_certificates(token: str, hits: list) -> list[LLMCertificate]:
 
 def screen_requirement(
     spec: RequirementSpec, *, vendor: Vendor, all_text: list[str], rag: RagService, llm: StructuredLLM,
-    as_of: date, global_conditions: list[str],
+    as_of: date, global_conditions: list[str], doc_texts: dict[str, str] | None = None,
 ) -> Verdict:
     token = required_token(spec)
     if not token:
@@ -138,9 +145,10 @@ def screen_requirement(
             document_category=c.document_category if c else "", page_number=c.page_number if c else 0,
             supporting_text=p.supporting_text, expiry_text=p.expiry_text if expiry_ok else None,
             holder_name=p.holder_name if holder_ok else None, certificate_number=p.certificate_number,
-            issuer=p.issuer, grounded=hit is not None,
+            issuer=p.issuer, grounded=hit is not None, document_text=(doc_texts or {}).get(c.document_id, "") if c else "",
         )
-        v = validate_candidate(spec, cand, vendor_name=vendor.name, as_of=as_of, global_conditions=global_conditions)
+        v = validate_candidate(spec, cand, vendor_name=vendor.name, as_of=as_of, global_conditions=global_conditions,
+                               vendor_texts=all_text)
         if p.expiry_text and not expiry_ok and v.status == ValidationStatus.NEEDS_HUMAN_REVIEW:
             v.reasons.append("Expiry text proposed by the model was not found verbatim in the documents")
         verdicts.append(v)
@@ -172,8 +180,10 @@ def screen_vendor(
         global_conditions = [r.description for r in eligibility_reqs if min_remaining_months([r.description])[0]]
         other_elig = [r for r in eligibility_reqs if not min_remaining_months([r.description])[0]]
         all_text = _vendor_pages_text(db, vendor_id)
+        doc_texts = _vendor_document_texts(db, vendor_id)
         computed = [(r, screen_requirement(_spec(r), vendor=vendor, all_text=all_text, rag=rag, llm=llm, as_of=as_of,
-                                           global_conditions=global_conditions)) for r in cert_reqs]  # inference first
+                                           global_conditions=global_conditions,
+                                           doc_texts=doc_texts)) for r in cert_reqs]  # inference first
         db.execute(delete(CertificateFinding).where(CertificateFinding.vendor_id == vendor_id))  # then one short write
         for r, verdict in computed:
             db.add(CertificateFinding(evaluation_id=evaluation_id, vendor_id=vendor_id, requirement_code=r.requirement_code,
